@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-26
+
+Look at the first point before you upgrade: a call that used to succeed after a
+lost connection may now raise an error, because Redis may already have done the
+work.
+
 ### Changed
 
 - **A write is no longer sent again when its reply is lost.** Redis may already
@@ -19,6 +25,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
   may be.
 - A pipeline that fails leaves nothing on its client. After a failed transaction,
   the client could only be used again once closed.
+- Require `solid-resp-ractor` 0.1.8. On Ruby 3.3 and Linux, a thread that waits for a
+  message without a timeout notices again that another thread closes its connection.
+  On Ruby 3.1, lists and pipelines with accents are read correctly.
 
 ### Added
 

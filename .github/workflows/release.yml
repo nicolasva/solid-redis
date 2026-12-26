@@ -24,7 +24,8 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: ruby
+          # Not "ruby": that name changes to a new version on the day of its release.
+          ruby-version: "4.0"
           bundler-cache: true
 
       - name: Publish gem

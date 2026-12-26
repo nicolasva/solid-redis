@@ -622,7 +622,7 @@ SolidRedis.config(
   refresh the topology on TRYAGAIN/CLUSTERDOWN, then raise
   `SolidRedis::FailoverError`.
 - Transactions helpers (MULTI/EXEC/WATCH), Cluster replica reads, middleware,
-  and an asynchronous actor pool are not part of version `1.0`.
+  and an asynchronous actor pool are not part of this gem.
 
 ### Isolation between callers
 
