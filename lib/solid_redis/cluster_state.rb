@@ -82,13 +82,17 @@ module SolidRedis
         raise ConnectionError, "No cluster node reachable: #{details}"
       end
 
-      @slots.fill(nil)
-      @nodes.clear
+      # Replaced once complete: an interruption halfway would leave the callers
+      # that follow without a node.
+      slots = Array.new(Cluster::KeySlot::SLOTS)
+      nodes = {}
       result.result[:ranges].each do |range|
         key = node_key(range[:master][:host], range[:master][:port])
-        node = @nodes[key] ||= node_config(range[:master][:host], range[:master][:port])
-        (range[:from]..range[:to]).each { |slot| @slots[slot] = node }
+        node = nodes[key] ||= node_config(range[:master][:host], range[:master][:port])
+        (range[:from]..range[:to]).each { |slot| slots[slot] = node }
       end
+      @slots = slots
+      @nodes = nodes
       @discovered = true
       @specification.notify(:resolved, "cluster", @nodes.keys.join(","))
     end

@@ -6,6 +6,50 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.14] - unreleased
+
+### Security
+
+- Isolate the callers that use the same connection one after the other. Under
+  some conditions, a call could receive the reply of an earlier one, and a
+  write could be reported as done although it was not. An application could
+  show one user the data of another. **Every earlier version is affected:
+  upgrade.** No configuration change is needed.
+- Do not pass on what a caller has set on its connection (transaction, `WATCH`,
+  database, user, connection settings) to the next borrower of a pool.
+- Do not quote the data received in the messages of `ProtocolError`, nor in
+  their `cause`.
+
+### Changed
+
+- A connection that is lost while `MULTI`, `WATCH`, `SELECT`, `AUTH`, `HELLO` or
+  a `CLIENT` setting other than the name is in force is no longer replaced
+  silently: the commands that follow raise `SolidRedis::ConnectionError` until
+  the end of the pool block, or until `Client#close`.
+- `SELECT`, `AUTH`, `HELLO`, `CLIENT SETNAME` and the like inside a pool block
+  now cost a new connection at the end of the block. Set the database, the user
+  and the name in the configuration instead.
+- Threads that share a `Client` wait for each other. As a consequence, a
+  `Client`, like a `Pool`, cannot be used inside a `Signal.trap` block.
+- A connection that has been idle for more than 10 ms is checked before it is
+  used again. It is replaced if the server has closed it.
+- After a `fork`, the child opens its own connections.
+- RESP3 push messages are skipped once `HELLO 3` has been sent, and refused
+  otherwise.
+- TLS errors are raised as `SolidRedis::ConnectionError`.
+
+### Fixed
+
+- Do not lose a place in the pool when a checkout, a return or the creation of
+  a client is interrupted, nor when a waiting thread is.
+- Do not leave a connection open when its opening or its closing is interrupted,
+  nor the short-lived one that asks a Sentinel or a cluster node for an address.
+- Do not forget a Sentinel, or the nodes of a cluster, when a call is interrupted
+  while it looks up an address. Every later call could fail.
+- Do not freeze or crash Ruby when several Ractors open connections at the same
+  time. Ruby up to 3.4, and 4.0 up to 4.0.5, are concerned
+  ([Ruby bug 22075](https://bugs.ruby-lang.org/issues/22075)).
+
 ## [1.0.13] - 2026-10-05
 
 ### Changed

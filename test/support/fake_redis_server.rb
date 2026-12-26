@@ -3,12 +3,15 @@
 require "socket"
 
 class FakeRedisServer
-  attr_reader :port
+  attr_reader :port, :path
 
-  def initialize(&responder)
+  # Listens on a free TCP port, or on a UNIX socket when a path is given: a test
+  # that opens thousands of connections would use up the ports of the machine.
+  def initialize(path: nil, &responder)
     @responder = responder
-    @server = TCPServer.new("127.0.0.1", 0)
-    @port = @server.local_address.ip_port
+    @path = path
+    @server = path ? UNIXServer.new(path) : TCPServer.new("127.0.0.1", 0)
+    @port = @server.local_address.ip_port unless path
     @commands = []
     @clients = []
     @subscriptions = {}

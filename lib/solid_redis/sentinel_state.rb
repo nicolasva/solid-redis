@@ -61,9 +61,9 @@ module SolidRedis
       end
     end
 
+    # One assignment: an interruption between two changes would lose the endpoint.
     def promote(endpoint)
-      @sentinels.delete(endpoint)
-      @sentinels.unshift(endpoint)
+      @sentinels = [endpoint] | @sentinels
     end
   end
 end

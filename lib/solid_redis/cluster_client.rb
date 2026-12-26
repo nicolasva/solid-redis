@@ -16,6 +16,7 @@ module SolidRedis
       @config = config
       @name = name
       @clients = {}
+      @used = {}.compare_by_identity
       @slot_cache = {}
       @state = config.state
     end
@@ -77,8 +78,17 @@ module SolidRedis
     def close
       clients = @clients.values
       @clients = {}
+      @used.clear
       clients.each(&:close)
       self
+    end
+
+    # See Client#recycle. Only the nodes used during the loan are concerned.
+    def recycle
+      return if @used.empty?
+
+      @used.each_key(&:recycle)
+      @used.clear
     end
 
     def server_url
@@ -120,6 +130,9 @@ module SolidRedis
           raise
         end
       rescue ConnectionError => error
+        # What the caller had set on this node is gone: nothing is sent again.
+        raise if client&.lost?
+
         drop(node)
         raise unless retry_connection && attempts < config.reconnect_attempts
 
@@ -149,11 +162,15 @@ module SolidRedis
     end
 
     def client_for(node)
-      @clients[node.server_key] ||= node.new_client(name: @name)
+      client = @clients[node.server_key] ||= node.new_client(name: @name)
+      @used[client] = true
+      client
     end
 
     def drop(node)
-      @clients.delete(node.server_key)&.close
+      client = @clients.delete(node.server_key)
+      @used.delete(client)
+      client&.close
     end
   end
 end

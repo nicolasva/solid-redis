@@ -4,15 +4,21 @@ require "openssl"
 require "socket"
 
 module SolidRedis
+  # One connection at a time, opened on the first command and replaced when it
+  # is lost. Threads that share a client wait for each other.
   class Client
+    LOST = "The connection was lost with what MULTI, WATCH, SELECT, AUTH, HELLO or CLIENT had set on it. " \
+      "Nothing was sent again. Call #close to start with a new connection."
+    private_constant :LOST
+
     attr_reader :config
 
     def initialize(config, name: nil)
       @config = config
       @name = name&.to_s
-      @socket = nil
-      @reader = nil
-      @target = nil
+      @exclusive = Mutex.new
+      @connection = nil
+      @lost = false
     end
 
     def call(*command)
@@ -20,10 +26,15 @@ module SolidRedis
     end
 
     def call_v(command)
-      with_reconnect do
-        write(RESP.encode(command))
-        @reader.read
+      error = nil
+      reply = exchange(RESP.encode(command)) do |connection|
+        value = connection.reply_to(command)
+        error = connection.reader.error
+        value
       end
+      raise error if error
+
+      reply
     end
 
     # Runs a blocking command such as BLPOP, BRPOP, BZPOPMIN or XREAD BLOCK.
@@ -38,49 +49,59 @@ module SolidRedis
     end
 
     def blocking_call_v(timeout, command)
-      with_reconnect { connect unless connected? }
-
-      read_timeout = timeout && timeout.positive? ? timeout + @target.read_timeout : nil
-      begin
-        write(RESP.encode(command))
-        @reader.with_timeout(read_timeout) { @reader.read }
-      rescue ProtocolError, ConnectionError, IO::WaitReadable, IO::WaitWritable, SystemCallError => error
-        handle_connection_failure(error)
-        raise error if error.is_a?(Error)
-
-        raise ConnectionError, error.message, cause: error
+      error = nil
+      reply = exchange(RESP.encode(command), replay: false) do |connection|
+        read_timeout = timeout && timeout.positive? ? timeout + connection.target.read_timeout : nil
+        connection.reader.with_timeout(read_timeout) do
+          value = connection.reply_to(command)
+          error = connection.reader.error
+          value
+        end
       end
+      raise error if error
+
+      reply
     end
 
     def pipelined(exception: true)
       pipeline = Pipeline.new
       yield pipeline
-      return [] if pipeline.commands.empty?
+      commands = pipeline.commands
+      return [] if commands.empty?
 
-      with_reconnect do
-        write(pipeline.commands.map { |command| RESP.encode(command) }.join)
-        results = pipeline.commands.map { @reader.read(exception: false) }
-        if exception && (error = results.find { |result| result.is_a?(CommandError) })
-          raise error
-        end
-
-        results
+      results = exchange(commands.map { |command| RESP.encode(command) }.join) do |connection|
+        commands.map { |command| connection.reply_to(command) }
       end
+      if exception && (error = results.find { |result| result.is_a?(CommandError) })
+        raise error
+      end
+
+      results
     end
 
     def connected?
-      @socket && !@socket.closed?
+      connection = @connection
+      connection && !connection.socket.closed?
     end
 
     def close
-      socket = @socket
-      target = @target
-      @socket = @reader = @target = nil
-      socket&.close
-      config.notify(:disconnected, target.server_url) if socket && target
+      discard
       self
-    rescue IOError
-      self
+    ensure
+      @lost = false
+    end
+
+    # Called by Pool at both ends of a loan, because the first call may have
+    # been interrupted. A connection that still owes a reply, or that keeps
+    # settings of its last caller, is not passed on.
+    def recycle
+      close if @lost || @connection&.dirty?
+    end
+
+    # True once a connection has been lost with settings that the caller relies
+    # on. Every command is then refused until #close.
+    def lost?
+      @lost
     end
 
     def server_url
@@ -89,47 +110,93 @@ module SolidRedis
 
     private
 
-    def with_reconnect
-      attempts = 0
-      begin
-        connect unless connected?
-        yield
-      rescue ProtocolError => error
-        handle_connection_failure(error)
-        raise
-      rescue ConnectionError, IO::WaitReadable, IO::WaitWritable, SystemCallError => error
-        handle_connection_failure(error)
-        if attempts < config.reconnect_attempts
-          attempts += 1
-          retry
-        end
-        raise error if error.is_a?(Error)
+    # Runs one request: sends +payload+ and lets the block read the replies.
+    # Whatever ends it early (an exception of any class, throw, Thread#kill,
+    # Fiber#raise), a connection that still owes a reply is closed. If the
+    # ensure is interrupted as well, #ready? refuses the connection later on.
+    def exchange(payload, replay: true)
+      @exclusive.synchronize do
+        raise ConnectionError, LOST if @lost
 
-        raise ConnectionError, error.message, cause: error
+        attempts = 0
+        begin
+          finished = connection = nil
+          current = @connection
+          connection = current&.ready? ? current : replace(current)
+          connection.write(payload)
+          reply = yield connection
+          finished = connection.settle
+          reply
+        rescue ProtocolError => error
+          handle_connection_failure(error, connection)
+          raise
+        rescue ConnectionError, IO::WaitReadable, IO::WaitWritable, SystemCallError => error
+          handle_connection_failure(error, connection)
+          if attempts < config.reconnect_attempts && (replay || connection.nil?) && !@lost
+            attempts += 1
+            retry
+          end
+          raise error if error.is_a?(Error)
+
+          raise ConnectionError, error.message, cause: error
+        ensure
+          discard(connection) unless finished
+        end
       end
     end
 
-    def handle_connection_failure(error)
-      close
+    def handle_connection_failure(error, connection)
+      discard(connection)
       config.reset if config.sentinel?
       config.notify(:connection_error, error.class.name, error.message)
     end
 
-    def connect
-      @target = config.sentinel? ? config.resolve : config
-      @socket = open_socket(@target)
-      @reader = RESP::Reader.new(@socket, read_timeout: @target.read_timeout)
-      authenticate
-      raw_call(["SELECT", @target.db]) unless @target.db.zero?
-      raw_call(["CLIENT", "SETNAME", @name]) if @name
-      verify_role if config.sentinel?
-      config.notify(:connected, @target.server_url)
-      self
-    rescue StandardError
-      close
-      raise
+    # Closes +connection+ and forgets it, unless another thread has already
+    # replaced it. The mask comes first: nobody would close the temporary client
+    # of an address lookup later on.
+    def discard(connection = @connection)
+      held = false
+      Thread.handle_interrupt(DEFERRED) do
+        @lost = true if connection&.bound?
+        connection&.close
+        held = connection&.equal?(@connection)
+        @connection = nil if held
+      end
+      config.notify(:disconnected, connection.target.server_url) if held
     end
 
+    def replace(connection)
+      discard(connection)
+      raise ConnectionError, LOST if @lost
+
+      connect
+    end
+
+    # The connection is only stored once its handshake is complete. Until then
+    # nobody else knows it, so it is closed here if anything ends this early.
+    def connect
+      target = config.sentinel? ? config.resolve : config
+      connection = nil
+      open_socket(target) { |socket| connection = Connection.new(socket, target) }
+      handshake(connection)
+      config.notify(:connected, target.server_url)
+      @connection = connection.prepared
+    ensure
+      # Both are nil if no socket could be opened.
+      Thread.handle_interrupt(DEFERRED) { connection.close unless connection.equal?(@connection) }
+      config.notify(:disconnected, target.server_url) unless connection.equal?(@connection)
+    end
+
+    def handshake(connection)
+      target = connection.target
+      raw_call(connection, ["AUTH", *target.username, target.password]) if target.password
+      raw_call(connection, ["SELECT", target.db]) unless target.db.zero?
+      raw_call(connection, ["CLIENT", "SETNAME", @name]) if @name
+      verify_role(connection) if config.sentinel?
+    end
+
+    # Yields the socket instead of returning it: an interruption in between would
+    # leave it open. The block returns the connection that will close it.
     def open_socket(target)
       if target.path
         socket = UNIXSocket.new(target.path)
@@ -138,7 +205,7 @@ module SolidRedis
         # Each request is written at once; Nagle would only delay it.
         socket.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
       end
-      return socket unless target.ssl?
+      return kept = yield(socket) unless target.ssl?
 
       context = OpenSSL::SSL::SSLContext.new
       apply_ssl_params(context, target.ssl_params || {})
@@ -146,16 +213,11 @@ module SolidRedis
       ssl_socket.hostname = target.host if ssl_socket.respond_to?(:hostname=)
       ssl_socket.sync_close = true
       ssl_connect(ssl_socket, target.connect_timeout)
-      ssl_socket
-    rescue TimeoutError
-      socket&.close
-      raise
+      kept = yield(ssl_socket)
     rescue IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError => error
-      socket&.close
       raise ConnectionError, error.message, cause: error
-    rescue ArgumentError
-      socket&.close
-      raise
+    ensure
+      Thread.handle_interrupt(DEFERRED) { Connection.release(socket) if socket && !kept }
     end
 
     def ssl_connect(socket, timeout)
@@ -182,45 +244,21 @@ module SolidRedis
       end
     end
 
-    def authenticate
-      return unless @target.password
-
-      command = @target.username ? ["AUTH", @target.username, @target.password] : ["AUTH", @target.password]
-      raw_call(command)
-    end
-
-    def verify_role
-      actual = raw_call(["ROLE"]).first
+    def verify_role(connection)
+      actual = raw_call(connection, ["ROLE"]).first
       expected = config.role == :master ? "master" : "slave"
       return if actual == expected
 
       raise FailoverError, "Expected Redis role #{expected.inspect}, got #{actual.inspect}"
     end
 
-    def raw_call(command)
-      write(RESP.encode(command))
-      @reader.read
-    end
+    def raw_call(connection, command)
+      connection.write(RESP.encode(command))
+      reply = connection.reply_to(command)
+      raise reply if reply.is_a?(CommandError)
 
-    def write(payload)
-      offset = 0
-      deadline = nil
-      while offset < payload.bytesize
-        chunk = offset.zero? ? payload : payload.byteslice(offset..)
-        written = @socket.write_nonblock(chunk, exception: false)
-        if written == :wait_writable
-          deadline ||= monotonic_time + @target.write_timeout
-          remaining = deadline - monotonic_time
-          if remaining <= 0 || !IO.select(nil, [@socket], nil, remaining)
-            raise TimeoutError, "Redis write timed out after #{@target.write_timeout}s"
-          end
-          next
-        end
-
-        offset += written
-      end
-    rescue IOError, SystemCallError => error
-      raise ConnectionError, error.message, cause: error
+      connection.settle
+      reply
     end
 
     def monotonic_time

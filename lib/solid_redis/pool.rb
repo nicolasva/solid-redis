@@ -2,6 +2,18 @@
 
 module SolidRedis
   class Pool
+    # A client, the loan that holds it, and the thread that has asked for it.
+    class Slot
+      attr_reader :client
+      attr_accessor :loan, :thread
+
+      def initialize(client)
+        @client = client
+        @loan = @thread = nil
+      end
+    end
+    private_constant :Slot
+
     attr_reader :size
 
     def initialize(config, size: 5, timeout: 1.0)
@@ -12,25 +24,53 @@ module SolidRedis
       @timeout = Float(timeout)
       raise ArgumentError, "Pool timeout must be positive" unless @timeout.positive?
 
+      @slots = []
       @available = []
-      @created = 0
+      @loans = 0
       @mutex = Mutex.new
       @resource = ConditionVariable.new
       @closed = false
       @owner = Ractor.current
     end
 
+    # Lends a client to the block. No slot is lost, and no client is lent twice,
+    # wherever an interruption lands. Each loan writes its number on its slot: a
+    # slot without a number is free, and a loan can only end if the slot still
+    # has its number. Ending it twice changes nothing, so a cleanup that was
+    # interrupted is simply done again.
     def with
       ensure_owner!
-      client = checkout
-      yield client
+      slot = loan = nil
+      pending = true
+      @mutex.synchronize do
+        slot = free_slot || add_slot || reclaim_slot || wait_for_slot
+        slot.thread = Thread.current
+        slot.loan = loan = (@loans += 1)
+        @available.pop
+      end
+      client = slot.client
+      begin
+        client.recycle
+        yield client
+      ensure
+        client.recycle
+        pending = put_back(slot, loan)
+      end
     ensure
-      checkin(client) if client
+      # Either the pool is closed, or something interrupted the lines above. This
+      # time, other interruptions have to wait.
+      if pending
+        begin
+          Thread.handle_interrupt(DEFERRED) { put_back(slot, loan, again: true) }
+        ensure
+          slot.client.close if loan && slot.loan == loan
+        end
+      end
     end
     alias_method :then, :with
 
     def call(*command)
-      with { |client| client.call(*command) }
+      with { |client| client.call_v(command) }
     end
 
     def call_v(command)
@@ -51,47 +91,68 @@ module SolidRedis
 
     def close
       ensure_owner!
-      clients = @mutex.synchronize do
+      slots = @mutex.synchronize do
         @closed = true
         @resource.broadcast
         @available.shift(@available.length)
       end
-      clients.each(&:close)
+      slots.each { |slot| slot.client.close }
       self
     end
 
     private
 
-    def checkout
-      deadline = monotonic_time + @timeout
-      @mutex.synchronize do
-        loop do
-          raise ClosedError, "Redis pool is closed" if @closed
-          return @available.pop unless @available.empty?
+    # Returns the last slot of the list, or nil if the list is empty.
+    def free_slot
+      raise ClosedError, "Redis pool is closed" if @closed
 
-          if @created < size
-            @created += 1
-            return @config.new_client
-          end
-
-          remaining = deadline - monotonic_time
-          unless remaining.positive?
-            raise CheckoutTimeoutError, "Redis pool checkout timed out after #{@timeout}s"
-          end
-
-          @resource.wait(@mutex, remaining)
-        end
-      end
+      @available[-1]
     end
 
-    def checkin(client)
+    def add_slot
+      return if @slots.length >= size
+
+      slot = Slot.new(@config.new_client)
+      @slots << slot # from here on, #reclaim_slot would find it
+      @available << slot
+      slot
+    end
+
+    # A slot is free again if its thread has ended without giving it back: this
+    # process was forked during the loan, or every cleanup was interrupted.
+    def reclaim_slot
+      slot = @slots.find { |candidate| candidate.loan.nil? || !candidate.thread.alive? }
+      return unless slot
+
+      slot.loan = nil
+      @available << slot
+      slot
+    end
+
+    def wait_for_slot
+      deadline = monotonic_time + @timeout
+      while (remaining = deadline - monotonic_time).positive?
+        @resource.wait(@mutex, remaining)
+        slot = free_slot
+        return slot if slot
+      end
+      raise CheckoutTimeoutError, "Redis pool checkout timed out after #{@timeout}s"
+    end
+
+    # Ends a loan, unless it has already ended. Returns true if the pool is
+    # closed: the client must then be closed as well. Always wakes a waiting
+    # thread: the current one may have consumed a wake-up and been interrupted
+    # before it could take a slot.
+    def put_back(slot, loan, again: false)
       @mutex.synchronize do
-        if @closed
-          @created -= 1
-          client.close
+        @resource.signal
+        if loan.nil? || slot.loan != loan
+          false
+        elsif @closed
+          true
         else
-          @available << client
-          @resource.signal
+          @available << slot unless again && @available.include?(slot)
+          slot.thread = slot.loan = nil
         end
       end
     end

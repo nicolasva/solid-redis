@@ -516,8 +516,8 @@ client.call("PING")            # [redis] ConnectionError: Connection reset by pe
 
 ### Strict at-most-once delivery
 
-Retries after a connection error may replay a command. Disable them for
-non-idempotent operations and handle the error yourself.
+Retries after a connection error may replay a command that Redis has already
+run. Disable them for non-idempotent operations and handle the error yourself.
 
 ```ruby
 config = SolidRedis.config(url: "redis://localhost:6379", reconnect_attempts: 0)
@@ -526,7 +526,8 @@ client = config.new_client
 begin
   client.call("LPUSH", "payments", payment_id)
 rescue SolidRedis::ConnectionError
-  # Nothing was retried; decide whether to re-enqueue.
+  # Nothing was retried, but the command may have run: only its reply is
+  # missing. Check before you send it again.
 end
 ```
 
@@ -562,9 +563,37 @@ SolidRedis.config(
 - Transactions helpers (MULTI/EXEC/WATCH), Cluster replica reads, middleware,
   and an asynchronous actor pool are not part of version `1.0`.
 
+### Isolation between callers
+
+- A reply is only delivered to the call that asked for it. When a call is
+  interrupted (`Timeout.timeout`, `Thread#raise`, `Thread#kill`, a signal), its
+  connection is closed and the next command opens a new one. Redis may still
+  run the interrupted command. If Ruby was still opening the socket, the garbage
+  collector closes it.
+- What a pool block has set on its connection ends with the block: an open
+  transaction, `WATCH`, `SELECT`, `AUTH`, `HELLO`, `CLIENT` settings, `READONLY`.
+  The connection is closed instead of being lent again. To avoid a reconnection
+  per block, set the database, the user and the name in the configuration.
+- If the connection is lost while a transaction, `WATCH`, `SELECT`, `AUTH`,
+  `HELLO` or a `CLIENT` setting other than the name is in force, the commands
+  that follow raise `SolidRedis::ConnectionError`: on a new connection they
+  would have another meaning. This lasts until the end of the pool block, or
+  until `Client#close`.
+- Threads that share a client wait for each other. Like a pool, a client cannot
+  be used inside a `Signal.trap` block.
+- After a `fork`, the child opens its own connections and leaves those of its
+  parent alone.
+- RESP3 push messages are skipped once `HELLO 3` has been sent.
+
+SolidRedis trusts the server and any proxy in between to follow the protocol.
+Replies carry no identifier, so a peer that sends one too many can shift those
+that follow. Unexpected data closes the connection when it is seen: right after
+a reply, or on a connection that has been idle for more than 10 ms. Use TLS on
+a network that you do not control.
+
 ### Known CRuby limitation
 
-Ractor support in CRuby is still experimental. On CRuby 3.4, running
+Ractor support in CRuby is still experimental. On CRuby 3.3 and 3.4, running
 **multiple threads inside multiple Ractors simultaneously** can hang
 intermittently in the VM scheduler. This is reproducible with plain
 `Thread` + CPU work in bare Ractors, without solid-redis, and is fixed
@@ -576,6 +605,10 @@ Safe patterns on CRuby 3.x:
 - multiple threads and a pool inside a single Ractor.
 
 Both are fully supported by this gem.
+
+CRuby 3.3 can also hang or crash when several Ractors do I/O without a pause,
+even with one thread each and without this gem. Prefer CRuby 4.0 for a program
+that runs several Ractors.
 
 An asynchronous `new_ractor_pool` would be a separate API: worker Ractors
 would own connections and exchange commands/results through messages or
@@ -699,7 +732,7 @@ bundle exec rake
 The default task runs the Minitest suite and builds the gem in `pkg/`. CI runs
 both on Ruby 3.1 through 4.0. The test suite includes bounded thread/Ractor
 stress and fault injection for truncated responses, timeouts, reconnects,
-Sentinel, and Cluster errors.
+Sentinel, and Cluster errors, and interrupts pooled calls at every step.
 
 Benchmarks and their comparison-only dependencies are maintained in the
 sibling `bench_mark_redis` project. Run its short throughput smoke test with:
@@ -710,9 +743,10 @@ SOLID_REDIS_PATH=../solid-redis bundle install
 bundle exec rake throughput
 ```
 
-The suite needs no running Redis: it uses an in-process fake server
-(`test/support/fake_redis_server.rb`) that speaks RESP2/RESP3, Sentinel,
-Pub/Sub and a three-node Cluster topology. To try a specific Ruby version:
+The suite needs no running Redis: it uses in-process fake servers.
+`test/support/fake_redis_server.rb` speaks RESP2/RESP3, Sentinel, Pub/Sub and a
+three-node Cluster topology; `test/support/mini_redis.rb` adds sessions and can
+hold a reply back at any byte. To try a specific Ruby version:
 
 ```sh
 RBENV_VERSION=4.0.1 rbenv exec bundle exec rake test

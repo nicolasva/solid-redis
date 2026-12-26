@@ -71,18 +71,22 @@ module SolidRedis
     def next_message(timeout: nil)
       attempts = 0
       loop do
-        ensure_connected
-        return unless @reader.wait_readable(timeout)
+        connection = nil
+        connection = stream
+        return unless connection.reader.wait_readable(timeout)
 
-        return decode(@reader.read)
+        return decode(connection.reader.read)
       rescue ProtocolError => error
-        handle_error(error)
+        handle_error(error, connection)
         raise
       rescue ConnectionError, IO::WaitReadable, IO::WaitWritable, SystemCallError => error
-        handle_error(error)
+        handle_error(error, connection)
         raise error if attempts >= config.reconnect_attempts
 
         attempts += 1
+      ensure
+        # The rest of a message read in part would be taken for the next one.
+        discard(connection) unless connection.nil? || connection.reader.complete?
       end
     end
 
@@ -121,39 +125,63 @@ module SolidRedis
       self
     end
 
+    # One thread may subscribe while another one waits for messages: only the
+    # threads that write exclude each other. If the command is interrupted, the
+    # connection is closed; the next one subscribes to the tracked lists.
     def transmit
-      attempts = 0
-      loop do
-        ensure_connected
-        return write(RESP.encode(yield))
-      rescue ProtocolError => error
-        handle_error(error)
-        raise
-      rescue ConnectionError, IO::WaitReadable, IO::WaitWritable, SystemCallError => error
-        handle_error(error)
-        raise error if attempts >= config.reconnect_attempts
+      @exclusive.synchronize do
+        attempts = 0
+        begin
+          sent = connection = nil
+          connection = current_connection
+          connection.post(RESP.encode(yield))
+          sent = true
+        rescue ProtocolError => error
+          handle_error(error, connection)
+          raise
+        rescue ConnectionError, IO::WaitReadable, IO::WaitWritable, SystemCallError => error
+          handle_error(error, connection)
+          raise error if attempts >= config.reconnect_attempts
 
-        attempts += 1
+          attempts += 1
+          retry
+        ensure
+          discard(connection) unless sent
+        end
       end
     end
 
-    def ensure_connected
-      return if connected?
+    # The connection to read from. The mutex is only needed to open one.
+    def stream
+      connection = @connection
+      return connection if connection&.open? && connection.reader.complete?
 
+      @exclusive.synchronize do
+        discard(connection) unless connection.nil? || connection.reader.complete?
+        current_connection
+      end
+    end
+
+    def current_connection
+      connection = @connection
+      return connection if connection&.open?
+
+      discard(connection)
       connect
-      resubscribe
     end
 
-    # Re-issues the tracked subscriptions on a fresh connection. Confirmation
-    # events flow back to the caller as :subscribe/:psubscribe/:ssubscribe.
-    def resubscribe
-      write(RESP.encode(["SUBSCRIBE", *@channels])) unless @channels.empty?
-      write(RESP.encode(["PSUBSCRIBE", *@patterns])) unless @patterns.empty?
-      write(RESP.encode(["SSUBSCRIBE", *@shards])) unless @shards.empty?
+    # Re-issues the tracked subscriptions as part of the handshake: a connection
+    # without them is never used. Confirmation events flow back to the caller as
+    # :subscribe/:psubscribe/:ssubscribe.
+    def handshake(connection)
+      super
+      lists = [["SUBSCRIBE", *@channels], ["PSUBSCRIBE", *@patterns], ["SSUBSCRIBE", *@shards]]
+      payload = lists.reject(&:one?).map { |command| RESP.encode(command) }.join
+      connection.post(payload) unless payload.empty?
     end
 
-    def handle_error(error)
-      close
+    def handle_error(error, connection)
+      discard(connection)
       config.reset if config.sentinel?
       config.notify(:connection_error, error.class.name, error.message)
       raise ConnectionError, error.message, cause: error unless error.is_a?(Error)
@@ -161,7 +189,7 @@ module SolidRedis
 
     def decode(reply)
       unless reply.is_a?(Array) && reply.first.is_a?(String)
-        raise ProtocolError, "Unexpected Pub/Sub reply: #{reply.inspect}"
+        raise ProtocolError, "Unexpected Pub/Sub reply"
       end
 
       type = reply[0].to_sym

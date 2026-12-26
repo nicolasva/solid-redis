@@ -33,7 +33,7 @@ class ClientTest < Minitest::Test
   def test_disables_nagle_on_tcp_connections
     client = SolidRedis.config(port: @server.port).new_client
     client.call("PING")
-    socket = client.instance_variable_get(:@socket)
+    socket = client.instance_variable_get(:@connection).socket
 
     assert socket.getsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY).bool
   ensure
