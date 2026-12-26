@@ -38,7 +38,12 @@ module SolidRedis
     # slot without a number is free, and a loan can only end if the slot still
     # has its number. Ending it twice changes nothing, so a cleanup that was
     # interrupted is simply done again.
-    def with
+    #
+    # +deadline+ is the time in seconds that Redis may take for the whole block,
+    # the wait for a client included. See Client#with_deadline.
+    def with(deadline: nil)
+      return Deadline.within(deadline) { with { |client| yield client } } if deadline
+
       ensure_owner!
       slot = loan = nil
       pending = true
@@ -139,13 +144,14 @@ module SolidRedis
     end
 
     def wait_for_slot
-      deadline = monotonic_time + @timeout
+      timeout = Deadline.cap(@timeout)
+      deadline = monotonic_time + timeout
       while (remaining = deadline - monotonic_time).positive?
         @resource.wait(@mutex, remaining)
         slot = free_slot
         return slot if slot
       end
-      raise CheckoutTimeoutError, "Redis pool checkout timed out after #{@timeout}s"
+      raise CheckoutTimeoutError, "Redis pool checkout timed out after #{timeout}s"
     end
 
     # Ends a loan, unless it has already ended. Returns true if the pool is

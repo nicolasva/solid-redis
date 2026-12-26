@@ -22,7 +22,7 @@ module SolidRedis
           }
         rescue SolidRedis::Error, KeyError, ArgumentError => error
           append_error(:sentinel_unavailable, "#{endpoint_label(endpoint)}: #{error.message}")
-          sleep SentinelState::SENTINEL_DELAY
+          sleep Deadline.cap(SentinelState::SENTINEL_DELAY)
         ensure
           client&.close
         end

@@ -25,6 +25,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - `idempotent_call` and `idempotent_call_v`, for `Client`, `Pool`, `ClusterClient`
   and in a pipeline: the command may run twice.
 - `SolidRedis::Error#outcome_unknown?`: true if Redis may have run the command.
+- A time limit for all that a block asks of Redis: `pool.with(deadline: 0.5) { ... }`
+  and `client.with_deadline(0.5) { ... }`. It covers the wait for a client, the
+  connection, the address lookups, the replies and the new attempts, and raises
+  `SolidRedis::TimeoutError`. Unlike `Timeout.timeout`, it interrupts nothing.
 
 ### Fixed
 

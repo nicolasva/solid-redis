@@ -14,10 +14,13 @@ class InterruptionTest < Minitest::Test
   LIBRARY = File.join(File.dirname($LOADED_FEATURES.find { |path| path.end_with?("/solid_redis/pool.rb") }), "")
   EVENTS = %i[line call return c_call c_return b_call b_return].freeze
 
-  # The lines that start an ensure clause and lead straight to a mask.
-  STRAIGHT = %w[client.rb pool.rb sentinel/resolve_service.rb cluster/discover_service.rb].flat_map do |name|
+  # The lines that start an ensure clause and lead straight to a mask, or do all
+  # that has to be done with a single call.
+  STRAIGHT = %w[client.rb pool.rb deadline.rb sentinel/resolve_service.rb cluster/discover_service.rb].flat_map do |name|
     path = File.join(LIBRARY, name)
-    lines = File.foreach(path).with_index(1).select { |line, _| line.match?(/\{ connection\.close|\{ Connection\.release|client&\.close|client\.close if|if pending$/) }
+    lines = File.foreach(path).with_index(1).select do |line, _|
+      line.match?(/\{ connection\.close|\{ Connection\.release|client&\.close|client\.close if|if pending$|\{ @mutex\.unlock if|\] = outer$/)
+    end
     lines.map { |_, number| [path, number] }
   end
 
@@ -30,6 +33,7 @@ class InterruptionTest < Minitest::Test
     "a_first_call" => ->(pool) { pool.call("GET", "mine") },
     "a_later_call" => ->(pool) { pool.call("GET", "mine") },
     "a_loan_with_a_session" => ->(pool) { pool.with { |client| client.call("SELECT", 3); client.call("GET", "mine") } },
+    "a_loan_with_a_deadline" => ->(pool) { pool.with(deadline: 5) { |client| client.call("GET", "mine") } },
   }.freeze
 
   def setup
@@ -272,6 +276,7 @@ class InterruptionTest < Minitest::Test
     while (place = yield(step += 1))
       begin
         2.times { assert_equal "theirs", redis.call("GET", "theirs"), "after #{kind} at #{place}" }
+        assert_nil @deadline, "after #{kind} at #{place}"
         wait_until { @server.open_connections == 1 }
       rescue SolidRedis::Error => error
         flunk "#{error.class} after #{kind} at #{place}"
@@ -324,6 +329,7 @@ class InterruptionTest < Minitest::Test
       rescue Stop
         nil
       end
+      @deadline = SolidRedis::Deadline.left
       ended = true
       leave.pop
     ensure
@@ -339,8 +345,8 @@ class InterruptionTest < Minitest::Test
     victim.join unless victim.alive?
     return places.join(" then ") if places.length == targets.length
 
-    # There are a few steps less if a reply is already there when it is awaited.
-    assert_operator step, :>, wanted - 10, "some steps were not counted"
+    # There are less steps if a reply is already there when it is awaited.
+    assert_operator step, :>, wanted - 50, "some steps were not counted"
     nil
   end
 

@@ -73,7 +73,7 @@ module SolidRedis
       loop do
         connection = nil
         connection = stream
-        return unless connection.reader.wait_readable(timeout)
+        break unless connection.reader.wait_readable(timeout)
 
         return decode(connection.reader.read)
       rescue ProtocolError => error
@@ -88,6 +88,8 @@ module SolidRedis
         # The rest of a message read in part would be taken for the next one.
         discard(connection) unless connection.nil? || connection.reader.complete?
       end
+      Deadline.check
+      nil
     end
 
     # Yields every incoming Message. When +timeout+ is given, yields +nil+
@@ -131,7 +133,8 @@ module SolidRedis
     # threads that write exclude each other. If the command is interrupted, the
     # connection is closed; the next one subscribes to the tracked lists.
     def transmit
-      @exclusive.synchronize do
+      Deadline::Lock.new(@exclusive).synchronize do
+        Deadline.check
         attempts = 0
         begin
           sent = connection = nil
@@ -158,7 +161,7 @@ module SolidRedis
       connection = @connection
       return connection if connection&.open? && connection.reader.complete?
 
-      @exclusive.synchronize do
+      Deadline::Lock.new(@exclusive).synchronize do
         discard(connection) unless connection.nil? || connection.reader.complete?
         current_connection
       end
@@ -176,6 +179,7 @@ module SolidRedis
     # without them is never used. Confirmation events flow back to the caller as
     # :subscribe/:psubscribe/:ssubscribe.
     def handshake(connection)
+      connection.reader.limit
       super
       lists = [["SUBSCRIBE", *@channels], ["PSUBSCRIBE", *@patterns], ["SSUBSCRIBE", *@shards]]
       payload = lists.reject(&:one?).map { |command| RESP.encode(command) }.join
@@ -186,6 +190,7 @@ module SolidRedis
       discard(connection)
       config.reset if config.sentinel?
       config.notify(:connection_error, error.class.name, error.message)
+      Deadline.check(error)
       raise ConnectionError, error.message, cause: error unless error.is_a?(Error)
     end
 

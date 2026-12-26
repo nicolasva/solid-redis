@@ -6,10 +6,11 @@ module SolidRedis
   class ClusterState
     def initialize(specification)
       @specification = specification
-      @mutex = Mutex.new
+      @mutex = Deadline::Lock.new
       @slots = Array.new(Cluster::KeySlot::SLOTS)
       @nodes = {}
       @failed = []
+      @turn = 0
       @discovered = false
     end
 
@@ -91,9 +92,12 @@ module SolidRedis
     def discover
       endpoints = @nodes.values.map { |config| { host: config.host, port: config.port } }
       endpoints |= @specification.node_endpoints | @failed
-      result = Cluster::DiscoverService.call(specification: @specification, endpoints: endpoints)
+      result = Cluster::DiscoverService.call(specification: @specification, endpoints: endpoints.rotate(@turn))
       # The errors are those of the nodes that were asked before.
       unless result.result
+        # A deadline may have left no time for the others: they come first next time.
+        @turn += 1
+        Deadline.check
         details = result.errors.map(&:message).join("; ")
         raise ConnectionError, "No cluster node reachable: #{details}"
       end
@@ -110,6 +114,7 @@ module SolidRedis
       @slots = slots
       @nodes = nodes
       @failed = []
+      @turn = 0
       @discovered = true
       @specification.notify(:resolved, "cluster", @nodes.keys.join(","))
     end

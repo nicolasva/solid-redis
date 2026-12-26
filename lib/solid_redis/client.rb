@@ -87,6 +87,14 @@ module SolidRedis
       results
     end
 
+    # Limits the time that Redis may take for the whole block: opening the
+    # connection, looking for its address, the replies and the new attempts. Then
+    # TimeoutError is raised, and #outcome_unknown? tells more. Every client that
+    # the current thread uses in the block is concerned.
+    def with_deadline(seconds)
+      Deadline.within(seconds) { yield self }
+    end
+
     def connected?
       connection = @connection
       connection && !connection.socket.closed?
@@ -140,14 +148,18 @@ module SolidRedis
     # although it may have run: :if_safe, :always or :never.
     def exchange(payload, request, again)
       unknown = false
-      @exclusive.synchronize do
+      # All that this costs without a deadline is this look: it must stay so.
+      limited = Thread.current[Deadline::KEY]
+      (limited ? Deadline::Lock.new(@exclusive) : @exclusive).synchronize do
         raise ConnectionError, LOST if @lost
 
+        give_up if limited && Deadline.over?
         attempts = 0
         begin
           finished = connection = nil
           current = @connection
           connection = current&.ready? ? current : replace(current)
+          connection.reader.limit if limited
           connection.write(payload)
           reply = yield connection
           finished = connection.settle
@@ -159,6 +171,7 @@ module SolidRedis
         rescue ConnectionError, IO::WaitReadable, IO::WaitWritable, SystemCallError => error
           unknown ||= run?(request, connection) && !safe?(request)
           handle_connection_failure(error, connection)
+          Deadline.check(error)
           if attempts < config.reconnect_attempts && !@lost && again?(request, connection, again)
             attempts += 1
             retry
@@ -172,6 +185,13 @@ module SolidRedis
       end
     rescue Error => error
       raise unknown ? error.outcome_unknown! : error
+    end
+
+    # Nothing is sent once the time is over. The connection is still good, but a
+    # transaction that its caller cannot finish must not swallow the next commands.
+    def give_up
+      discard if @connection&.bound?
+      Deadline.check
     end
 
     # True if Redis may have run +request+. It only runs a command that it has
@@ -236,6 +256,7 @@ module SolidRedis
       target = config.sentinel? ? config.resolve : config
       connection = nil
       open_socket(target) { |socket| connection = Connection.new(socket, target) }
+      connection.reader.limit if Deadline.left
       handshake(connection)
       config.notify(:connected, target.server_url)
       @connection = connection.prepared
@@ -259,7 +280,14 @@ module SolidRedis
       if target.path
         socket = UNIXSocket.new(target.path)
       else
-        socket = Socket.tcp(target.host, target.port, connect_timeout: target.connect_timeout)
+        hosts = addresses(target)
+        begin
+          socket = Socket.tcp(hosts.first, target.port, connect_timeout: Deadline.cap(target.connect_timeout, hosts.length))
+        rescue SystemCallError
+          hosts.shift
+          retry unless hosts.empty?
+          raise
+        end
         # Each request is written at once; Nagle would only delay it.
         socket.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
       end
@@ -270,12 +298,20 @@ module SolidRedis
       ssl_socket = OpenSSL::SSL::SSLSocket.new(socket, context)
       ssl_socket.hostname = target.host if ssl_socket.respond_to?(:hostname=)
       ssl_socket.sync_close = true
-      ssl_connect(ssl_socket, target.connect_timeout)
+      ssl_connect(ssl_socket, Deadline.cap(target.connect_timeout))
       kept = yield(ssl_socket)
     rescue IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError => error
       raise ConnectionError, error.message, cause: error
     ensure
       Thread.handle_interrupt(DEFERRED) { Connection.release(socket) if socket && !kept }
+    end
+
+    # Ruby allows +connect_timeout+ for each address of a host. With a deadline, all
+    # of them share what is left: one that does not answer leaves some to the next.
+    def addresses(target)
+      return [target.host] unless Deadline.left
+
+      Addrinfo.getaddrinfo(target.host, target.port, nil, :STREAM, timeout: Deadline.cap(target.connect_timeout)).map(&:ip_address)
     end
 
     def ssl_connect(socket, timeout)
@@ -285,8 +321,10 @@ module SolidRedis
         return if result == socket
 
         remaining = deadline - monotonic_time
-        raise TimeoutError, "TLS handshake timed out after #{timeout}s" unless remaining.positive?
-
+        unless remaining.positive?
+          Deadline.check
+          raise TimeoutError, "TLS handshake timed out after #{timeout}s"
+        end
         readers = result == :wait_readable ? [socket] : nil
         writers = result == :wait_writable ? [socket] : nil
         IO.select(readers, writers, nil, remaining)

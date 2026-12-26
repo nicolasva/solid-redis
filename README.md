@@ -229,6 +229,36 @@ client.idempotent_call("EVAL", script, 1, "job:42", token) # the script checks t
 - `reconnect_attempts` limits the number of attempts. With `0`, nothing is ever
   sent again.
 
+## Limiting the total time
+
+`connect_timeout`, `read_timeout` and `write_timeout` limit a single wait, and one
+call may wait many times. A deadline limits all that a block asks of Redis:
+
+```ruby
+pool.with(deadline: 0.5) do |client| # seconds
+  client.call("GET", "session:42")
+end
+
+client.with_deadline(0.5) { client.call("GET", "session:42") } # without a pool
+```
+
+It covers the wait for a client of the pool, the connection, the lookup of the
+address by Sentinel or in the cluster, the replies and the new attempts. When the
+time is over, the call raises `SolidRedis::TimeoutError`, and
+[`outcome_unknown?`](#when-a-connection-is-lost) tells whether Redis may have run it.
+
+Prefer a deadline to `Timeout.timeout`, which can interrupt your program anywhere,
+even while it cleans up.
+
+- Your own code is not interrupted. If it has used up the time, the next call
+  raises and sends nothing.
+- The deadline counts for every client that the current thread uses in the block,
+  but not for other threads. In nested blocks, the first deadline to come counts.
+- Ask Redis to block for less time than the block has: with `deadline: 5`, for
+  example, `client.blocking_call(3, "BLPOP", "jobs", 3)`.
+- Two waits are not limited: the resolution of a host name before Ruby 4.0, and the
+  connection to a Unix socket. Use an IP address if this matters.
+
 ## Blocking commands
 
 `blocking_call(timeout, *command)` runs BLPOP, BRPOP, BZPOPMIN, XREAD BLOCK
@@ -600,7 +630,8 @@ SolidRedis.config(
   interrupted (`Timeout.timeout`, `Thread#raise`, `Thread#kill`, a signal), its
   connection is closed and the next command opens a new one. Redis may still
   run the interrupted command. If Ruby was still opening the socket, the garbage
-  collector closes it.
+  collector closes it. To limit the time of a call, prefer a
+  [deadline](#limiting-the-total-time): it interrupts nothing.
 - What a pool block has set on its connection ends with the block: an open
   transaction, `WATCH`, `SELECT`, `AUTH`, `HELLO`, `CLIENT` settings, `READONLY`.
   The connection is closed instead of being lent again. To avoid a reconnection

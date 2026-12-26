@@ -50,9 +50,10 @@ module SolidRedis
         written = @socket.write_nonblock(chunk, exception: false)
         if written == :wait_writable
           @sent = offset.zero? ? :nothing : :part
-          deadline ||= monotonic_time + @target.write_timeout
+          deadline ||= monotonic_time + Deadline.cap(@target.write_timeout)
           remaining = deadline - monotonic_time
           if remaining <= 0 || !IO.select(nil, [@socket], nil, remaining)
+            Deadline.check
             raise TimeoutError, "Redis write timed out after #{@target.write_timeout}s"
           end
           next

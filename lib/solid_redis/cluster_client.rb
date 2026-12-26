@@ -62,6 +62,11 @@ module SolidRedis
       results
     end
 
+    # See Client#with_deadline.
+    def with_deadline(seconds)
+      Deadline.within(seconds) { yield self }
+    end
+
     def connected?
       @clients.values.any?(&:connected?)
     end
@@ -89,16 +94,19 @@ module SolidRedis
     private
 
     def distribute(pipeline)
+      unknown = false
       commands = pipeline.commands
       declared = pipeline.declared
       answered = []
       results = Array.new(commands.length)
       commands.each_with_index.group_by { |command, _| node_for(command) }.each do |node, group|
-        replies = client_for(node).pipelined(exception: false) { |batch| group.each { |command, _| batch.call_v(command) } }
+        client = client_for(node)
+        replies = client.pipelined(exception: false) { |batch| group.each { |command, _| batch.call_v(command) } }
         group.each_with_index { |(_, index), position| results[index] = replies[position] }
         answered << group
-      rescue ConnectionError
-        @state.forget(node)
+      rescue ConnectionError => error
+        unknown = error.outcome_unknown?
+        forget(node, client)
         raise
       end
 
@@ -114,7 +122,8 @@ module SolidRedis
     rescue Error => error
       # What the other nodes have already done remains.
       done = answered.flatten(1).reject { |_, index| elsewhere?(results[index]) }
-      raise done.all? { |command, _| Replay.safe?(command) } ? error : error.outcome_unknown!
+      unknown ||= !done.all? { |command, _| Replay.safe?(command) }
+      raise unknown ? error.outcome_unknown! : error
     end
 
     # True if the node has not run the command, because it belongs to another one
@@ -150,7 +159,7 @@ module SolidRedis
           raise FailoverError, "Cluster unavailable: #{error.message}" if redirections > config.max_redirections
 
           asking = false
-          sleep RETRY_DELAY
+          sleep Deadline.cap(RETRY_DELAY)
           @state.refresh
           node = node_for(command)
         else
@@ -158,9 +167,9 @@ module SolidRedis
         end
       rescue ConnectionError => error
         unknown ||= error.outcome_unknown?
-        @state.forget(node)
+        forget(node, client)
         # What the caller had set on this node is gone: nothing is sent again.
-        raise if client&.lost?
+        raise if client&.lost? || Deadline.over?
 
         drop(node)
         raise if again == :never || (unknown && again == :if_safe) || attempts >= config.reconnect_attempts
@@ -195,6 +204,12 @@ module SolidRedis
       client = @clients[node.server_key] ||= node.new_client(name: @name)
       @used[client] = true
       client
+    end
+
+    # A client that is still connected has nothing against its node: the deadline
+    # was over before anything was sent.
+    def forget(node, client)
+      @state.forget(node) unless client&.connected?
     end
 
     def drop(node)

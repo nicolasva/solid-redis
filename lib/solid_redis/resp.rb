@@ -56,6 +56,18 @@ module SolidRedis
         # may keep its short cut for them. Without this line it is only slower.
         @passthrough = true
         @complete = true
+        @io = io
+        @limited = false
+      end
+
+      # From now on, no wait lasts longer than the deadline of the current block
+      # allows. Without it, the reader does not look for a deadline: this takes 4 %
+      # of the time of a call.
+      def limit
+        return if @limited
+
+        @source = SolidRespRactor::Sources::IO.new(@io, selector: Deadline)
+        @limited = true
       end
 
       def read(exception: true)
@@ -77,6 +89,7 @@ module SolidRedis
         # they must not reach the logs, not even through #cause.
         raise ProtocolError, error.message[/\A[^:,]*/], cause: nil
       rescue SolidRespRactor::TimeoutError => error
+        Deadline.check
         raise TimeoutError, error.message, cause: error
       rescue SolidRespRactor::ConnectionError, OpenSSL::SSL::SSLError => error
         raise ConnectionError, error.message, cause: error

@@ -8,7 +8,7 @@ module SolidRedis
       @specification = specification
       @sentinels = specification.sentinel_endpoints.dup
       @resolved = nil
-      @mutex = Mutex.new
+      @mutex = Deadline::Lock.new
     end
 
     def resolve
@@ -38,6 +38,8 @@ module SolidRedis
       )
       # The errors are those of the Sentinels that were asked before.
       unless result.result
+        # A deadline may have left no time for the others: they come first next time.
+        @sentinels = @sentinels.rotate
         details = result.errors.map(&:message).join("; ")
         raise ConnectionError, "No Sentinel available for #{@specification.name.inspect}: #{details}"
       end
