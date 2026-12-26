@@ -36,7 +36,8 @@ module SolidRedis
         specification: @specification,
         endpoints: @sentinels.dup,
       )
-      unless result.successful? && result.result
+      # The errors are those of the Sentinels that were asked before.
+      unless result.result
         details = result.errors.map(&:message).join("; ")
         raise ConnectionError, "No Sentinel available for #{@specification.name.inspect}: #{details}"
       end

@@ -101,7 +101,38 @@ class SentinelConfigTest < Minitest::Test
     replica&.stop
   end
 
+  def test_asks_the_next_sentinel_when_the_first_one_is_gone
+    config = sentinels(unused_port, @sentinel.port)
+    client = config.new_client
+
+    assert_equal "PONG", client.call("PING")
+    assert_equal @sentinel.port, config.sentinels.first[:port], "the one that answers must be asked first from now on"
+  ensure
+    client&.close
+  end
+
+  def test_asks_the_next_sentinel_when_the_first_one_does_not_know_the_master
+    other = FakeRedisServer.new { |_command| nil }
+    client = sentinels(other.port, @sentinel.port).new_client
+
+    assert_equal "PONG", client.call("PING")
+  ensure
+    client&.close
+    other&.stop
+  end
+
+  def test_tells_why_each_sentinel_was_of_no_use
+    ports = [unused_port, unused_port]
+    error = assert_raises(SolidRedis::ConnectionError) { sentinels(*ports).new_client.call("PING") }
+
+    ports.each { |port| assert_includes error.message, "127.0.0.1:#{port}: " }
+  end
+
   private
+
+  def sentinels(*ports)
+    SolidRedis.sentinel(name: "mymaster", sentinels: ports.map { |port| { host: "127.0.0.1", port: port } }, timeout: 0.2)
+  end
 
   def redis_server(role)
     FakeRedisServer.new do |command|

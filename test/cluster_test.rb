@@ -160,6 +160,30 @@ class ClusterTest < Minitest::Test
     pool&.close
   end
 
+  def test_asks_the_next_node_when_the_first_one_is_gone
+    config = SolidRedis.cluster(nodes: [unused_port, @nodes[1].port].map { |port| "127.0.0.1:#{port}" }, timeout: 0.5)
+    client = config.new_client
+
+    assert_equal "OK", client.call("SET", "foo", "1")
+  ensure
+    client&.close
+  end
+
+  def test_follows_a_failover_of_the_first_node
+    client = @config.new_client
+    key = %w[foo bar baz qux].find { |name| @owner[SolidRedis::Cluster::KeySlot.for(name)] == 0 }
+    client.call("SET", key, "1")
+    @table.synchronize do
+      @owner.fill(1)
+      @ranges = [[0, @owner.length - 1, 1]]
+    end
+    @nodes[0].stop
+
+    assert_equal "1", client.call("GET", key)
+  ensure
+    client&.close
+  end
+
   def test_rejects_non_zero_database
     assert_raises(ArgumentError) { SolidRedis.cluster(nodes: ["127.0.0.1:1"], db: 1) }
   end

@@ -28,3 +28,12 @@ module RactorCompat
 end
 
 Minitest::Test.include RactorCompat
+
+module Ports
+  # A port on which nobody listens.
+  def unused_port
+    TCPServer.open("127.0.0.1", 0) { |server| server.local_address.ip_port }
+  end
+end
+
+Minitest::Test.include Ports

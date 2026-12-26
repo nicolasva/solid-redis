@@ -77,7 +77,8 @@ module SolidRedis
       endpoints = @nodes.values.map { |config| { host: config.host, port: config.port } }
       endpoints |= @specification.node_endpoints
       result = Cluster::DiscoverService.call(specification: @specification, endpoints: endpoints)
-      unless result.successful? && result.result
+      # The errors are those of the nodes that were asked before.
+      unless result.result
         details = result.errors.map(&:message).join("; ")
         raise ConnectionError, "No cluster node reachable: #{details}"
       end

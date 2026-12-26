@@ -26,6 +26,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
   and in a pipeline: the command may run twice.
 - `SolidRedis::Error#outcome_unknown?`: true if Redis may have run the command.
 
+### Fixed
+
+- Ask the next Sentinel when the first one of the list is down or does not know the
+  master, and the next node when the first one of a cluster is down. Until now, the
+  call failed with "No Sentinel available" or "No cluster node reachable" although
+  another one had answered, and a client could not follow the failover of the first
+  node of a cluster.
+
 ## [1.0.14] - 2026-12-26
 
 ### Security
