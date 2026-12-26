@@ -9,6 +9,7 @@ module SolidRedis
       @mutex = Mutex.new
       @slots = Array.new(Cluster::KeySlot::SLOTS)
       @nodes = {}
+      @failed = []
       @discovered = false
     end
 
@@ -35,7 +36,7 @@ module SolidRedis
 
     def nodes
       @mutex.synchronize do
-        discover unless @discovered
+        discover if !@discovered || @nodes.empty?
         @nodes.values
       end
     end
@@ -58,6 +59,20 @@ module SolidRedis
       @mutex.synchronize { @nodes[node_key(host, port)] ||= node_config(host, port) }
     end
 
+    # To be called when +node+ has failed. The next call for one of its slots
+    # asks the other nodes who owns it now, and +node+ last. Nothing to do if the
+    # topology has already been replaced.
+    def forget(node)
+      @mutex.synchronize do
+        key = node_key(node.host, node.port)
+        next unless @nodes[key].equal?(node)
+
+        @slots = @slots.map { |owner| owner unless owner.equal?(node) }
+        @failed |= [{ host: node.host, port: node.port }]
+        @nodes.delete(key)
+      end
+    end
+
     def reset
       @mutex.synchronize do
         @discovered = false
@@ -75,7 +90,7 @@ module SolidRedis
     # Must be called with the mutex held.
     def discover
       endpoints = @nodes.values.map { |config| { host: config.host, port: config.port } }
-      endpoints |= @specification.node_endpoints
+      endpoints |= @specification.node_endpoints | @failed
       result = Cluster::DiscoverService.call(specification: @specification, endpoints: endpoints)
       # The errors are those of the nodes that were asked before.
       unless result.result
@@ -94,6 +109,7 @@ module SolidRedis
       end
       @slots = slots
       @nodes = nodes
+      @failed = []
       @discovered = true
       @specification.notify(:resolved, "cluster", @nodes.keys.join(","))
     end

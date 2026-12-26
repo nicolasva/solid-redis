@@ -171,17 +171,61 @@ class ClusterTest < Minitest::Test
 
   def test_follows_a_failover_of_the_first_node
     client = @config.new_client
-    key = %w[foo bar baz qux].find { |name| @owner[SolidRedis::Cluster::KeySlot.for(name)] == 0 }
-    client.call("SET", key, "1")
-    @table.synchronize do
-      @owner.fill(1)
-      @ranges = [[0, @owner.length - 1, 1]]
-    end
-    @nodes[0].stop
+    key = fail_over(client)
 
     assert_equal "1", client.call("GET", key)
   ensure
     client&.close
+  end
+
+  # These are not sent again. But the first failure must be the only one.
+  {
+    "blocking_calls" => ->(client, key) { client.blocking_call(1, "GET", key) },
+    "pipelines" => ->(client, key) { client.pipelined { |pipeline| pipeline.call("GET", key) }.first },
+  }.each do |name, call|
+    define_method("test_#{name}_find_the_node_that_has_taken_over") do
+      client = @config.new_client
+      key = fail_over(client)
+      assert_raises(SolidRedis::ConnectionError) { call.(client, key) }
+
+      assert_equal "1", call.(client, key)
+    ensure
+      client&.close
+    end
+  end
+
+  def test_a_command_without_a_key_goes_to_another_node_when_the_first_one_is_gone
+    client = @config.new_client
+    client.call("PING")
+    @nodes[0].stop
+
+    assert_equal "PONG", client.call("PING")
+  ensure
+    client&.close
+  end
+
+  # After a network failure, for example. The address that was configured may no
+  # longer be the one of a node.
+  def test_the_nodes_are_asked_again_once_all_of_them_have_failed
+    client = @config.new_client
+    client.call("PING")
+    @config.state.nodes.each { |node| @config.state.forget(node) }
+    @nodes[0].stop
+
+    assert_equal "OK", client.call("SET", "foo", "1")
+  ensure
+    client&.close
+  end
+
+  # Two threads may have lost the same node. The second one does not undo what the
+  # first one has found out.
+  def test_a_late_error_does_not_undo_a_new_topology
+    old = @config.state.nodes
+    @config.state.refresh
+    current = @config.state.nodes
+    old.each { |node| @config.state.forget(node) }
+
+    assert_equal current.map(&:object_id), @config.state.nodes.map(&:object_id)
   end
 
   def test_rejects_non_zero_database
@@ -189,6 +233,18 @@ class ClusterTest < Minitest::Test
   end
 
   private
+
+  # Sets a key of the first node, then replaces this node by the second one.
+  def fail_over(client)
+    key = %w[foo bar baz qux].find { |name| @owner[SolidRedis::Cluster::KeySlot.for(name)] == 0 }
+    client.call("SET", key, "1")
+    @table.synchronize do
+      @owner.fill(1)
+      @ranges = [[0, @owner.length - 1, 1]]
+    end
+    @nodes[0].stop
+    key
+  end
 
   def fake_node(index)
     FakeRedisServer.new do |command|

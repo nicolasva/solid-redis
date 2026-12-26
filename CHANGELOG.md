@@ -33,6 +33,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   call failed with "No Sentinel available" or "No cluster node reachable" although
   another one had answered, and a client could not follow the failover of the first
   node of a cluster.
+- In a cluster, find the node that has taken over also when a client only sends
+  pipelines or blocking commands. They never asked for the new topology, and failed
+  until another command did. A command without a key goes to another node when the
+  first one is down.
 
 ## [1.0.14] - 2026-12-26
 

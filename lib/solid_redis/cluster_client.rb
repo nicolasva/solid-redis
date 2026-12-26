@@ -97,6 +97,9 @@ module SolidRedis
         replies = client_for(node).pipelined(exception: false) { |batch| group.each { |command, _| batch.call_v(command) } }
         group.each_with_index { |(_, index), position| results[index] = replies[position] }
         answered << group
+      rescue ConnectionError
+        @state.forget(node)
+        raise
       end
 
       results.each_with_index do |result, index|
@@ -155,6 +158,7 @@ module SolidRedis
         end
       rescue ConnectionError => error
         unknown ||= error.outcome_unknown?
+        @state.forget(node)
         # What the caller had set on this node is gone: nothing is sent again.
         raise if client&.lost?
 
@@ -163,7 +167,6 @@ module SolidRedis
 
         attempts += 1
         config.notify(:connection_error, error.class.name, error.message)
-        @state.refresh
         node = node_for(command)
       end
     rescue Error => error
