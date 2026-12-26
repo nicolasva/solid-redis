@@ -21,26 +21,35 @@ module SolidRedis
 
     attr_reader :socket, :reader, :target
 
+    # How much of the last request may have left: :nothing, :part or :all.
+    attr_reader :sent
+
     def initialize(socket, target)
       @socket = socket
       @target = target
       @reader = RESP::Reader.new(socket, read_timeout: target.read_timeout)
       @pid = Process.pid
       @owed = false
+      @sent = :nothing
       @state = 0
       @effects = {}
       @used_at = monotonic_time
     end
 
     # Sends a request. The caller then reads every reply and calls #settle.
+    #
+    # An interruption can hide how much the socket has taken. So all of the
+    # request counts as sent, until the socket says that a part is left.
     def write(payload)
       @owed = true
       offset = 0
       deadline = nil
       while offset < payload.bytesize
         chunk = offset.zero? ? payload : payload.byteslice(offset..)
+        @sent = :all
         written = @socket.write_nonblock(chunk, exception: false)
         if written == :wait_writable
+          @sent = offset.zero? ? :nothing : :part
           deadline ||= monotonic_time + @target.write_timeout
           remaining = deadline - monotonic_time
           if remaining <= 0 || !IO.select(nil, [@socket], nil, remaining)
@@ -52,6 +61,7 @@ module SolidRedis
         offset += written
       end
     rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => error
+      @sent = offset.zero? ? :nothing : :part
       raise ConnectionError, error.message, cause: error
     end
 
@@ -69,6 +79,18 @@ module SolidRedis
       effect = @effects[command[0]] || effect_of(command)
       @state = effect == :none ? @state & Session::LASTING : Session.after(@state, effect, reply)
       reply
+    end
+
+    # Reads the replies to a pipeline. What its first commands have set only
+    # counts once the last reply is there: a caller who gets an error instead
+    # relies on nothing.
+    def replies_to(commands)
+      before = @state
+      replies = commands.map { |command| reply_to(command) }
+      complete = true
+      replies
+    ensure
+      @state = before unless complete
     end
 
     # Ends a request. Whatever follows the last reply would be taken for the

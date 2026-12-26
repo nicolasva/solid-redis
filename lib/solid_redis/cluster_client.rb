@@ -26,7 +26,16 @@ module SolidRedis
     end
 
     def call_v(command)
-      route(command) { |client| client.call_v(command) }
+      route(command, :if_safe) { |client| client.call_v(command) }
+    end
+
+    # See Client#idempotent_call.
+    def idempotent_call(*command)
+      idempotent_call_v(command)
+    end
+
+    def idempotent_call_v(command)
+      route(command, :always) { |client| client.idempotent_call_v(command) }
     end
 
     def blocking_call(timeout, *command)
@@ -34,36 +43,18 @@ module SolidRedis
     end
 
     def blocking_call_v(timeout, command)
-      route(command, retry_connection: false) { |client| client.blocking_call_v(timeout, command) }
+      route(command, :never) { |client| client.blocking_call_v(timeout, command) }
     end
 
     # Groups commands by node, runs one pipeline per node and restores the
-    # original order. Redirected commands are replayed individually.
+    # original order. Redirected commands are replayed individually. If a
+    # connection fails, nothing is sent again.
     def pipelined(exception: true)
       pipeline = Client::Pipeline.new
       yield pipeline
-      commands = pipeline.commands
-      return [] if commands.empty?
+      return [] if pipeline.commands.empty?
 
-      results = Array.new(commands.length)
-      commands.each_with_index.group_by { |command, _| node_for(command) }.each do |node, group|
-        replies = client_for(node).pipelined(exception: false) do |batch|
-          group.each { |command, _| batch.call_v(command) }
-        end
-        group.each_with_index { |(_, index), position| results[index] = replies[position] }
-      end
-
-      results.each_with_index do |result, index|
-        next unless result.is_a?(CommandError)
-        next unless result.message.match?(REDIRECTION) || transient_error?(result)
-
-        results[index] = begin
-          call_v(commands[index])
-        rescue CommandError => error
-          error
-        end
-      end
-
+      results = distribute(pipeline)
       if exception && (error = results.find { |result| result.is_a?(CommandError) })
         raise error
       end
@@ -97,7 +88,40 @@ module SolidRedis
 
     private
 
-    def route(command, retry_connection: true)
+    def distribute(pipeline)
+      commands = pipeline.commands
+      declared = pipeline.declared
+      answered = []
+      results = Array.new(commands.length)
+      commands.each_with_index.group_by { |command, _| node_for(command) }.each do |node, group|
+        replies = client_for(node).pipelined(exception: false) { |batch| group.each { |command, _| batch.call_v(command) } }
+        group.each_with_index { |(_, index), position| results[index] = replies[position] }
+        answered << group
+      end
+
+      results.each_with_index do |result, index|
+        next unless elsewhere?(result)
+
+        results[index] = begin
+          declared&.key?(index) ? idempotent_call_v(commands[index]) : call_v(commands[index])
+        rescue CommandError => error
+          error
+        end
+      end
+    rescue Error => error
+      # What the other nodes have already done remains.
+      done = answered.flatten(1).reject { |_, index| elsewhere?(results[index]) }
+      raise done.all? { |command, _| Replay.safe?(command) } ? error : error.outcome_unknown!
+    end
+
+    # True if the node has not run the command, because it belongs to another one
+    # or because the cluster is changing.
+    def elsewhere?(result)
+      result.is_a?(CommandError) && (result.message.match?(REDIRECTION) || transient_error?(result))
+    end
+
+    def route(command, again)
+      unknown = false
       node = node_for(command)
       redirections = 0
       attempts = 0
@@ -130,17 +154,20 @@ module SolidRedis
           raise
         end
       rescue ConnectionError => error
+        unknown ||= error.outcome_unknown?
         # What the caller had set on this node is gone: nothing is sent again.
         raise if client&.lost?
 
         drop(node)
-        raise unless retry_connection && attempts < config.reconnect_attempts
+        raise if again == :never || (unknown && again == :if_safe) || attempts >= config.reconnect_attempts
 
         attempts += 1
         config.notify(:connection_error, error.class.name, error.message)
         @state.refresh
         node = node_for(command)
       end
+    rescue Error => error
+      raise unknown ? error.outcome_unknown! : error
     end
 
     def node_for(command)

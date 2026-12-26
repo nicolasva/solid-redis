@@ -77,6 +77,15 @@ module SolidRedis
       with { |client| client.call_v(command) }
     end
 
+    # See Client#idempotent_call.
+    def idempotent_call(*command)
+      with { |client| client.idempotent_call_v(command) }
+    end
+
+    def idempotent_call_v(command)
+      with { |client| client.idempotent_call_v(command) }
+    end
+
     def blocking_call(timeout, *command)
       with { |client| client.blocking_call_v(timeout, command) }
     end

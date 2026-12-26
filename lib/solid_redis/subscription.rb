@@ -102,6 +102,8 @@ module SolidRedis
       raise Error, "Regular commands are not available on a Pub/Sub connection"
     end
     alias_method :call_v, :call
+    alias_method :idempotent_call, :call
+    alias_method :idempotent_call_v, :call
     alias_method :pipelined, :call
     alias_method :blocking_call, :call
     alias_method :blocking_call_v, :call

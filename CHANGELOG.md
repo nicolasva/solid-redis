@@ -6,6 +6,26 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **A write is no longer sent again when its reply is lost.** Redis may already
+  have run it: a counter could go up twice, a job could be added twice. The call
+  now raises `SolidRedis::ConnectionError` or `SolidRedis::TimeoutError`, and the
+  `outcome_unknown?` of this error is true. As before, a command that only reads is
+  sent again, and so is any command that had not completely left.
+  To keep the old behaviour for a command that may run twice, send it with
+  `idempotent_call`.
+- A pipeline is only sent again if none of it has left, or if each of its commands
+  may be.
+- A pipeline that fails leaves nothing on its client. After a failed transaction,
+  the client could only be used again once closed.
+
+### Added
+
+- `idempotent_call` and `idempotent_call_v`, for `Client`, `Pool`, `ClusterClient`
+  and in a pipeline: the command may run twice.
+- `SolidRedis::Error#outcome_unknown?`: true if Redis may have run the command.
+
 ## [1.0.14] - 2026-12-26
 
 ### Security

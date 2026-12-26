@@ -184,6 +184,51 @@ The pool may be shared by threads in its owning Ractor. It must not be sent to
 another Ractor. Create a separate pool inside every Ractor, as in the example
 above.
 
+## When a connection is lost
+
+Redis may have run a command although its reply never came. SolidRedis only
+sends a command again if this can do no harm:
+
+| The connection fails | Command that only reads | `idempotent_call` | Any other command |
+|---|---|---|---|
+| before the last byte of the command has left | sent again | sent again | sent again |
+| later, without a complete reply | sent again | sent again | raises |
+
+The error is a `SolidRedis::ConnectionError`, or a subclass such as
+`SolidRedis::TimeoutError`. Its `outcome_unknown?` is true if the command may
+have run:
+
+```ruby
+begin
+  client.call("LPUSH", "payments", payment_id)
+rescue SolidRedis::ConnectionError => error
+  raise unless error.outcome_unknown?
+
+  # Redis has added the payment, will still add it, or never will.
+  # Look at the list before you send the command again.
+end
+```
+
+If running your command twice gives the same result, say so. It is then sent
+again like a read:
+
+```ruby
+client.idempotent_call("SET", "user:1", "Ada")
+client.idempotent_call("EVAL", script, 1, "job:42", token) # the script checks the token first
+```
+
+`INCR`, `LPUSH` and `PUBLISH` do not: never send them this way.
+
+- A pipeline is sent again if none of it has left, or if each of its commands
+  only reads or was added with `pipeline.idempotent_call`. A transaction also
+  needs `pipeline.idempotent_call("EXEC")`.
+- In the middle of a transaction, or after `WATCH`, `SELECT` or `AUTH`, nothing is
+  sent again: see [Isolation between callers](#isolation-between-callers).
+- Commands that SolidRedis does not know, such as those of the Redis modules,
+  count as writes.
+- `reconnect_attempts` limits the number of attempts. With `0`, nothing is ever
+  sent again.
+
 ## Blocking commands
 
 `blocking_call(timeout, *command)` runs BLPOP, BRPOP, BZPOPMIN, XREAD BLOCK
@@ -195,8 +240,8 @@ pool.blocking_call(5, "BLPOP", "jobs", 5)   # => ["jobs", "payload"] or nil
 pool.blocking_call(nil, "BLPOP", "jobs", 0) # waits forever
 ```
 
-A blocking command is never retried after a connection error, because the
-element may already have been consumed. While it waits, its connection stays
+A blocking command is never sent twice, because the element may already have been
+consumed: `outcome_unknown?` tells it. While it waits, its connection stays
 checked out: size pools with room for concurrent blocking waiters plus regular
 traffic, and keep the pool `timeout` short so other threads fail fast instead
 of freezing.
@@ -287,6 +332,10 @@ position of EVAL/FCALL, XREAD/XREADGROUP, ZUNION-style and keyless commands.
 Redis are raised as `SolidRedis::CommandError`. Cluster only supports database
 `0`; `blocking_call` is routed like any other command.
 
+When a connection is lost, a command follows the [same rules](#when-a-connection-is-lost)
+as with a single server. A pipeline is not sent again. If one of the nodes has
+already done its part, the `outcome_unknown?` of the error is true.
+
 ## Configuration
 
 Direct Redis options:
@@ -304,7 +353,7 @@ Direct Redis options:
 | `connect_timeout` | `timeout` | Connection timeout |
 | `read_timeout` | `timeout` | Read timeout |
 | `write_timeout` | `timeout` | Write timeout |
-| `reconnect_attempts` | `1` | Retries after a connection error |
+| `reconnect_attempts` | `1` | New attempts [when a connection is lost](#when-a-connection-is-lost) |
 | `ssl` | `false` | Enable TLS |
 | `ssl_params` | | Immutable `OpenSSL::SSL::SSLContext` attributes |
 
@@ -514,23 +563,6 @@ client.call("PING")            # [redis] ConnectionError: Connection reset by pe
                                # [redis] mymaster -> redis://10.0.0.16:6379
 ```
 
-### Strict at-most-once delivery
-
-Retries after a connection error may replay a command that Redis has already
-run. Disable them for non-idempotent operations and handle the error yourself.
-
-```ruby
-config = SolidRedis.config(url: "redis://localhost:6379", reconnect_attempts: 0)
-client = config.new_client
-
-begin
-  client.call("LPUSH", "payments", payment_id)
-rescue SolidRedis::ConnectionError
-  # Nothing was retried, but the command may have run: only its reply is
-  # missing. Check before you send it again.
-end
-```
-
 ### Unix socket and TLS
 
 ```ruby
@@ -551,10 +583,9 @@ SolidRedis.config(
   tables are never shared between Ractors.
 - Multiple threads in one Ractor share one protected Sentinel resolution or
   Cluster topology.
-- Redis command errors are never retried.
-- Connection errors may retry a command according to `reconnect_attempts`.
-  Applications requiring strict at-most-once semantics should set it to `0`.
-  Blocking commands and Pub/Sub never replay a command.
+- A command that Redis has refused is never sent again.
+- A write that Redis may have run is never sent again, unless you have declared
+  it with `idempotent_call`.
 - A pool waits up to its checkout timeout and then raises
   `SolidRedis::CheckoutTimeoutError`.
 - Cluster clients follow up to `max_redirections` MOVED/ASK redirections and

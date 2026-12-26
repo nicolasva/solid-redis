@@ -9,13 +9,20 @@ require_relative "fake_redis_server"
 class MiniRedis < FakeRedisServer
   # Stops the reply to one command after +after+ bytes, until #open.
   class Gate
-    attr_reader :command, :after
+    attr_reader :command, :after, :reply
 
-    def initialize(command, after)
-      @command = command
+    def initialize(command, after: 0, cut: false, reply: nil)
+      @command = command.map(&:to_s)
       @after = after
+      @cut = cut
+      @reply = reply
       @reached = Queue.new
       @opened = Queue.new
+    end
+
+    # True if the connection is closed there instead.
+    def cut?
+      @cut
     end
 
     def hold
@@ -41,17 +48,37 @@ class MiniRedis < FakeRedisServer
     @data = Hash.new { |databases, db| databases[db] = {} }
     @writes = Hash.new(0)
     @redirections = {}
+    @slots = nil
     @gates = []
     @reading = true
     @open = 0
     super(path: path) { |command| raise "not used: #{command}" }
   end
 
+  # Changes the password, or the nodes that CLUSTER SLOTS announces: a list of
+  # [first slot, last slot, port].
+  attr_writer :password, :slots
+
   # Holds the next reply to +command+.
   def hold(*command, after: 0)
-    gate = Gate.new(command.map(&:to_s), after)
-    @mutex.synchronize { @gates << gate }
-    gate
+    add_gate(Gate.new(command, after: after))
+  end
+
+  # Runs the next +command+, and closes the connection after +after+ bytes of
+  # its reply.
+  def cut(*command, after: 0)
+    add_gate(Gate.new(command, after: after, cut: true))
+  end
+
+  # Answers the next +command+ with +reply+, without running it.
+  def answer(*command, reply)
+    add_gate(Gate.new(command, reply: reply)).open
+  end
+
+  # Refuses new connections. Those that are open stay.
+  def stop_listening
+    @server.close
+    @accept_thread.join
   end
 
   # Stops reading the connections, so that a long request gets stuck halfway.
@@ -94,6 +121,11 @@ class MiniRedis < FakeRedisServer
 
   private
 
+  def add_gate(gate)
+    @mutex.synchronize { @gates << gate }
+    gate
+  end
+
   # Like Redis, ignores a command that has not been received to its last byte,
   # and does not check that an argument really ends where its length says.
   def read_command(socket)
@@ -116,9 +148,11 @@ class MiniRedis < FakeRedisServer
         @commands << command
         @gates.find { |candidate| candidate.command == command }.tap { |found| @gates.delete(found) }
       end
-      reply = dispatch(session, command)
+      reply = gate&.reply || dispatch(session, command)
       if gate
         socket.write(reply.byteslice(0, gate.after))
+        break if gate.cut?
+
         gate.hold
         reply = reply.byteslice(gate.after..)
       end
@@ -193,7 +227,7 @@ class MiniRedis < FakeRedisServer
     when "EXEC", "DISCARD" then finish(session, name)
     when "CLIENT", "SCRIPT", "READONLY", "READWRITE", "ASKING", "REPLCONF", "MONITOR" then client(session, arguments)
     when "ROLE" then encode(["master", 0, []])
-    when "CLUSTER" then encode([[0, 16_383, ["127.0.0.1", port, "node"]]])
+    when "CLUSTER" then encode((@slots || [[0, 16_383, port]]).map { |from, to, port| [from, to, ["127.0.0.1", port, "node-#{port}"]] })
     when "RESET", "QUIT"
       session.db = 0
       session.queue = session.watched = session.name = nil

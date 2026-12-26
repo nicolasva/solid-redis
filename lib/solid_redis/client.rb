@@ -21,20 +21,27 @@ module SolidRedis
       @lost = false
     end
 
+    # If the connection fails after the command has been sent, a command that
+    # only reads is sent again. Any other one may have run: it raises an error
+    # whose #outcome_unknown? is true.
     def call(*command)
       call_v(command)
     end
 
     def call_v(command)
-      error = nil
-      reply = exchange(RESP.encode(command)) do |connection|
-        value = connection.reply_to(command)
-        error = connection.reader.error
-        value
-      end
-      raise error if error
+      run(command, :if_safe)
+    end
 
-      reply
+    # The same for a command that changes something, but that may run twice: it is
+    # sent again as well. Only the caller can know this. "SET key value" gives the
+    # same result twice, as does a script that checks a token first; INCR, RPUSH
+    # and PUBLISH do not.
+    def idempotent_call(*command)
+      run(command, :always)
+    end
+
+    def idempotent_call_v(command)
+      run(command, :always)
     end
 
     # Runs a blocking command such as BLPOP, BRPOP, BZPOPMIN or XREAD BLOCK.
@@ -50,7 +57,7 @@ module SolidRedis
 
     def blocking_call_v(timeout, command)
       error = nil
-      reply = exchange(RESP.encode(command), replay: false) do |connection|
+      reply = exchange(RESP.encode(command), command, :never) do |connection|
         read_timeout = timeout && timeout.positive? ? timeout + connection.target.read_timeout : nil
         connection.reader.with_timeout(read_timeout) do
           value = connection.reply_to(command)
@@ -63,15 +70,16 @@ module SolidRedis
       reply
     end
 
+    # A pipeline is only sent again if each of its commands may be: it only reads,
+    # or was added by Pipeline#idempotent_call.
     def pipelined(exception: true)
       pipeline = Pipeline.new
       yield pipeline
       commands = pipeline.commands
       return [] if commands.empty?
 
-      results = exchange(commands.map { |command| RESP.encode(command) }.join) do |connection|
-        commands.map { |command| connection.reply_to(command) }
-      end
+      payload = commands.map { |command| RESP.encode(command) }.join
+      results = exchange(payload, pipeline, :if_safe) { |connection| connection.replies_to(commands) }
       if exception && (error = results.find { |result| result.is_a?(CommandError) })
         raise error
       end
@@ -110,11 +118,28 @@ module SolidRedis
 
     private
 
+    def run(command, again)
+      error = nil
+      reply = exchange(RESP.encode(command), command, again) do |connection|
+        value = connection.reply_to(command)
+        error = connection.reader.error
+        value
+      end
+      raise error if error
+
+      reply
+    end
+
     # Runs one request: sends +payload+ and lets the block read the replies.
     # Whatever ends it early (an exception of any class, throw, Thread#kill,
     # Fiber#raise), a connection that still owes a reply is closed. If the
     # ensure is interrupted as well, #ready? refuses the connection later on.
-    def exchange(payload, replay: true)
+    #
+    # +request+ is the command, or the pipeline. It is looked at when the
+    # connection fails. Then +again+ tells whether it may be sent a second time
+    # although it may have run: :if_safe, :always or :never.
+    def exchange(payload, request, again)
+      unknown = false
       @exclusive.synchronize do
         raise ConnectionError, LOST if @lost
 
@@ -126,13 +151,15 @@ module SolidRedis
           connection.write(payload)
           reply = yield connection
           finished = connection.settle
-          reply
+          unknown ? doubt(reply) : reply
         rescue ProtocolError => error
+          unknown ||= run?(request, connection) && !safe?(request)
           handle_connection_failure(error, connection)
           raise
         rescue ConnectionError, IO::WaitReadable, IO::WaitWritable, SystemCallError => error
+          unknown ||= run?(request, connection) && !safe?(request)
           handle_connection_failure(error, connection)
-          if attempts < config.reconnect_attempts && (replay || connection.nil?) && !@lost
+          if attempts < config.reconnect_attempts && !@lost && again?(request, connection, again)
             attempts += 1
             retry
           end
@@ -143,6 +170,37 @@ module SolidRedis
           discard(connection) unless finished
         end
       end
+    rescue Error => error
+      raise unknown ? error.outcome_unknown! : error
+    end
+
+    # True if Redis may have run +request+. It only runs a command that it has
+    # received to its last byte, but the first commands of a pipeline may be
+    # complete when the last ones are not.
+    def run?(request, connection)
+      return false unless connection
+
+      request.is_a?(Pipeline) ? connection.sent != :nothing : connection.sent == :all
+    end
+
+    def safe?(request)
+      request.is_a?(Pipeline) ? request.safe? : Replay.safe?(request)
+    end
+
+    def again?(request, connection, again)
+      case again
+      when :never then connection.nil?
+      when :always then true
+      else !run?(request, connection) || (request.is_a?(Pipeline) ? request.repeatable? : Replay.safe?(request))
+      end
+    end
+
+    # The first attempt may have run: an error that answers another one does not
+    # tell what has become of it.
+    def doubt(reply)
+      reply.outcome_unknown! if reply.is_a?(Error)
+      reply.each { |item| doubt(item) } if reply.is_a?(Array)
+      reply
     end
 
     def handle_connection_failure(error, connection)
@@ -266,10 +324,13 @@ module SolidRedis
     end
 
     class Pipeline
-      attr_reader :commands
+      # The commands, and the positions of those that were declared: a Hash, or
+      # nil if there is none.
+      attr_reader :commands, :declared
 
       def initialize
         @commands = []
+        @declared = nil
       end
 
       def call(*command)
@@ -280,6 +341,27 @@ module SolidRedis
       def call_v(command)
         @commands << command
         nil
+      end
+
+      # See Client#idempotent_call.
+      def idempotent_call(*command)
+        idempotent_call_v(command)
+      end
+
+      def idempotent_call_v(command)
+        (@declared ||= {})[@commands.length] = true
+        @commands << command
+        nil
+      end
+
+      # True if no command changes anything.
+      def safe?
+        @commands.all? { |command| Replay.safe?(command) }
+      end
+
+      # True if every command may run twice.
+      def repeatable?
+        @commands.each_with_index.all? { |command, index| @declared&.key?(index) || Replay.safe?(command) }
       end
     end
   end

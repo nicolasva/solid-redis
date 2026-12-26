@@ -82,9 +82,9 @@ module SolidRedis
       end
     end
 
+    # The first two words of +command+, in capitals.
     def words(command)
       Array(command).flatten(1).first(2).map { |word| word.to_s.b.upcase }
     end
-    private_class_method :words
   end
 end
