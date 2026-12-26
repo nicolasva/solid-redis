@@ -133,7 +133,7 @@ module SolidRedis
     # threads that write exclude each other. If the command is interrupted, the
     # connection is closed; the next one subscribes to the tracked lists.
     def transmit
-      Deadline::Lock.new(@exclusive).synchronize do
+      Lock.new(@exclusive).synchronize do
         Deadline.check
         attempts = 0
         begin
@@ -161,7 +161,7 @@ module SolidRedis
       connection = @connection
       return connection if connection&.open? && connection.reader.complete?
 
-      Deadline::Lock.new(@exclusive).synchronize do
+      Lock.new(@exclusive).synchronize do
         discard(connection) unless connection.nil? || connection.reader.complete?
         current_connection
       end

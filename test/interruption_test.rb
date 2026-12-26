@@ -16,10 +16,10 @@ class InterruptionTest < Minitest::Test
 
   # The lines that start an ensure clause and lead straight to a mask, or do all
   # that has to be done with a single call.
-  STRAIGHT = %w[client.rb pool.rb deadline.rb sentinel/resolve_service.rb cluster/discover_service.rb].flat_map do |name|
+  STRAIGHT = %w[client.rb pool.rb lock.rb deadline.rb sentinel/resolve_service.rb cluster/discover_service.rb].flat_map do |name|
     path = File.join(LIBRARY, name)
     lines = File.foreach(path).with_index(1).select do |line, _|
-      line.match?(/\{ connection\.close|\{ Connection\.release|client&\.close|client\.close if|if pending$|\{ @mutex\.unlock if|\] = outer$/)
+      line.match?(/\{ connection\.close|\{ Connection\.release|client&\.close|client\.close if|if pending$|mutex\.unlock if|Lock\.pass_on|\] = outer$/)
     end
     lines.map { |_, number| [path, number] }
   end

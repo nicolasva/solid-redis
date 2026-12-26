@@ -41,6 +41,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
   pipelines or blocking commands. They never asked for the new topology, and failed
   until another command did. A command without a key goes to another node when the
   first one is down.
+- When a thread that waits for a shared client is interrupted (`Timeout.timeout`,
+  `Thread#raise`, `Thread#kill`), the next thread that waits for this client goes on.
+  It could sleep next to a free client until somebody else used it
+  ([Ruby bug 22719](https://bugs.ruby-lang.org/issues/22719)). The same holds for a
+  shared subscription, a Sentinel and a cluster.
 
 ## [1.0.14] - 2026-12-26
 

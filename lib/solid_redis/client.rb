@@ -147,10 +147,11 @@ module SolidRedis
     # connection fails. Then +again+ tells whether it may be sent a second time
     # although it may have run: :if_safe, :always or :never.
     def exchange(payload, request, again)
-      unknown = false
+      unknown = entered = false
       # All that this costs without a deadline is this look: it must stay so.
       limited = Thread.current[Deadline::KEY]
-      (limited ? Deadline::Lock.new(@exclusive) : @exclusive).synchronize do
+      (limited ? Lock.new(@exclusive) : @exclusive).synchronize do
+        entered = true
         raise ConnectionError, LOST if @lost
 
         give_up if limited && Deadline.over?
@@ -185,6 +186,8 @@ module SolidRedis
       end
     rescue Error => error
       raise unknown ? error.outcome_unknown! : error
+    ensure
+      Lock.pass_on(@exclusive) unless entered
     end
 
     # Nothing is sent once the time is over. The connection is still good, but a

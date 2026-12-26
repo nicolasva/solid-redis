@@ -113,19 +113,6 @@ class DeadlineTest < Minitest::Test
     assert_equal "PONG", client.with_deadline(5) { client.call("PING") }
   end
 
-  # As with a Mutex. The inner call must not unlock what the outer one holds.
-  def test_a_thread_does_not_wait_for_itself
-    mutex = Mutex.new
-    lock = SolidRedis::Deadline::Lock.new(mutex)
-    SolidRedis::Deadline.within(10) do
-      lock.synchronize do
-        assert_raises(ThreadError) { lock.synchronize { flunk } }
-        assert_predicate mutex, :owned?
-      end
-    end
-    refute_predicate mutex, :locked?
-  end
-
   # --- how the time is counted
 
   def test_the_calls_of_a_block_share_the_time

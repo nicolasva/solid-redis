@@ -76,7 +76,7 @@ module SolidRedis
     def state
       registry = Ractor.current[LOCAL_STATE_KEY]
       unless registry
-        registry = { mutex: Mutex.new, states: {} }
+        registry = { mutex: Lock.new, states: {} }
         Ractor.current[LOCAL_STATE_KEY] = registry
       end
 

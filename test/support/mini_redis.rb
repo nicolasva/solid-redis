@@ -59,9 +59,9 @@ class MiniRedis < FakeRedisServer
   # [first slot, last slot, port].
   attr_writer :password, :slots
 
-  # Holds the next reply to +command+.
-  def hold(*command, after: 0)
-    add_gate(Gate.new(command, after: after))
+  # Holds the next reply to +command+, or +reply+ instead of it.
+  def hold(*command, after: 0, reply: nil)
+    add_gate(Gate.new(command, after: after, reply: reply))
   end
 
   # Runs the next +command+, and closes the connection after +after+ bytes of

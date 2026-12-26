@@ -13,28 +13,6 @@ module SolidRedis
   module Deadline
     KEY = :solid_redis_deadline
 
-    # Locks a mutex, but does not wait for it beyond a deadline.
-    class Lock
-      def initialize(mutex = Mutex.new)
-        @mutex = mutex
-      end
-
-      def synchronize
-        return @mutex.synchronize { yield } unless Thread.current[KEY]
-        raise ThreadError, "deadlock; recursive locking" if @mutex.owned?
-
-        begin
-          until @mutex.try_lock
-            Deadline.check
-            sleep 0.001
-          end
-          yield
-        ensure
-          Thread.handle_interrupt(DEFERRED) { @mutex.unlock if @mutex.owned? }
-        end
-      end
-    end
-
     module_function
 
     # Runs the block. In nested blocks, the first deadline that comes counts.

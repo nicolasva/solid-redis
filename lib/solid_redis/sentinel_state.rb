@@ -8,7 +8,7 @@ module SolidRedis
       @specification = specification
       @sentinels = specification.sentinel_endpoints.dup
       @resolved = nil
-      @mutex = Deadline::Lock.new
+      @mutex = Lock.new
     end
 
     def resolve

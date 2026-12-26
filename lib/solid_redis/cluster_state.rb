@@ -6,7 +6,7 @@ module SolidRedis
   class ClusterState
     def initialize(specification)
       @specification = specification
-      @mutex = Deadline::Lock.new
+      @mutex = Lock.new
       @slots = Array.new(Cluster::KeySlot::SLOTS)
       @nodes = {}
       @failed = []

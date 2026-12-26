@@ -105,10 +105,15 @@ module SolidRedis
 
     def close
       ensure_owner!
-      slots = @mutex.synchronize do
-        @closed = true
-        @resource.broadcast
-        @available.shift(@available.length)
+      slots = nil
+      begin
+        @mutex.synchronize do
+          @closed = true
+          @resource.broadcast
+          slots = @available.shift(@available.length)
+        end
+      ensure
+        Lock.pass_on(@mutex) unless slots
       end
       slots.each { |slot| slot.client.close }
       self
